@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<openbox_menu xmlns="http://openbox.org/3.4/menu">
+  <menu id="root-menu" label="MTKClient Docker">
+    <item label="Start / Restart MTKClient GUI">
+      <action name="Execute">
+        <command>supervisorctl -c /etc/mtkclient/supervisord.conf restart mtk_gui</command>
+      </action>
+    </item>
+    <item label="Stop MTKClient GUI (Free USB for CLI)">
+      <action name="Execute">
+        <command>supervisorctl -c /etc/mtkclient/supervisord.conf stop mtk_gui</command>
+      </action>
+    </item>
+    <separator/>
+    <item label="Open Terminal (/data)">
+      <action name="Execute">
+        <command>xterm -T "MTKClient Terminal" -fg "#e5e7eb" -bg "#111827" -fa "DejaVu Sans Mono" -fs 11 -e bash -c "cd /data &amp;&amp; exec bash"</command>
+      </action>
+    </item>
+    <item label="List USB Devices (lsusb)">
+      <action name="Execute">
+        <command>xterm -T "USB Devices" -fg "#e5e7eb" -bg "#111827" -fa "DejaVu Sans Mono" -fs 11 -e bash -c "lsusb; echo ''; echo 'Press Enter to close...'; read -r"</command>
+      </action>
+    </item>
+    <separator/>
+    <menu id="client-list-combined-menu"/>
+    <separator/>
+    <item label="Reconfigure Openbox">
+      <action name="Reconfigure"/>
+    </item>
+  </menu>
+</openbox_menu>

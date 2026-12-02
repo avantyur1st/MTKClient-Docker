@@ -1,0 +1,36 @@
+services:
+  mtkclient:
+    image: ${MTKCLIENT_IMAGE:-mtkclient-docker}:${IMAGE_TAG:-latest}
+    container_name: mtkclient
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        MTKCLIENT_REF: ${MTKCLIENT_REF:-f591dcffa90684ea6e6973c373dd06a8a0a5c640}
+        MTKCLIENT_CACHE_BUST: ${MTKCLIENT_CACHE_BUST:-0}
+    restart: unless-stopped
+    stdin_open: true
+    tty: true
+    shm_size: "512m"
+    ports:
+      - "${NOVNC_BIND:-127.0.0.1}:${NOVNC_PORT:-6080}:6080"
+    volumes:
+      # Host folder for backups, firmware, custom DA loaders, and logs
+      - "${DATA_DIR:-./data}:/data"
+      # Dynamic USB bus mount for hotplug/re-enumeration (BROM -> Preloader -> DA)
+      - "/dev/bus/usb:/dev/bus/usb"
+      # Inherit host timezone automatically unless TZ is explicitly set in .env
+      - "/etc/localtime:/etc/localtime:ro"
+    device_cgroup_rules:
+      # Major 189: USB bus devices (/dev/bus/usb/*)
+      - "c 189:* rwm"
+      # Major 166: CDC-ACM serial devices (/dev/ttyACM*) for --serialport
+      - "c 166:* rwm"
+    environment:
+      - PUID=${PUID:-1000}
+      - PGID=${PGID:-1000}
+      - MODE=${MODE:-gui}
+      - VNC_RESOLUTION=${VNC_RESOLUTION:-1280x800}
+      - VNC_PASSWORD=${VNC_PASSWORD:-}
+      # Only forwarded if set in .env; otherwise glibc uses host /etc/localtime
+      - TZ

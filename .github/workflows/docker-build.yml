@@ -1,0 +1,253 @@
+name: Build and Publish Multi-Arch Docker Image
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+    paths-ignore:
+      - "*.md"
+      - "LICENSE"
+  pull_request:
+    branches:
+      - main
+    paths-ignore:
+      - "*.md"
+      - "LICENSE"
+  schedule:
+    # Weekly Sunday 03:00 UTC build of the "edge" tag from latest bkerler/mtkclient main
+    - cron: "0 3 * * 0"
+  workflow_dispatch:
+    inputs:
+      mtkclient_ref:
+        description: "bkerler/mtkclient ref (leave empty for pinned default, or pass a tag, commit SHA, or 'latest')"
+        required: false
+        default: ""
+        type: string
+      custom_tag:
+        description: "Optional custom GHCR image tag (e.g. v2.1.4.1 or custom-test)"
+        required: false
+        default: ""
+        type: string
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  resolve:
+    name: Resolve Upstream Ref & Tags
+    runs-on: ubuntu-24.04
+    outputs:
+      image: ${{ steps.meta.outputs.image }}
+      mtkclient_ref: ${{ steps.meta.outputs.mtkclient_ref }}
+      resolved_sha: ${{ steps.meta.outputs.resolved_sha }}
+      short_sha: ${{ steps.meta.outputs.short_sha }}
+      mtk_version: ${{ steps.meta.outputs.mtk_version }}
+      build_date: ${{ steps.meta.outputs.build_date }}
+      tags: ${{ steps.meta.outputs.tags }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve upstream bkerler/mtkclient commit and GHCR tags
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_REF: ${{ inputs.mtkclient_ref }}
+          INPUT_CUSTOM_TAG: ${{ inputs.custom_tag }}
+          REPO_FULL: ${{ github.repository }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+          GITHUB_REF_TYPE: ${{ github.ref_type }}
+        run: |
+          set -euo pipefail
+
+          IMAGE="ghcr.io/$(echo "${REPO_FULL}" | tr '[:upper:]' '[:lower:]')"
+          DEFAULT_REF="$(grep -m1 '^ARG MTKCLIENT_REF=' Dockerfile | cut -d '=' -f 2)"
+          BUILD_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+
+          if [ "${EVENT_NAME}" = "schedule" ]; then
+            TARGET_REF="latest"
+          elif [ "${EVENT_NAME}" = "workflow_dispatch" ] && [ -n "${INPUT_REF}" ]; then
+            TARGET_REF="${INPUT_REF}"
+          else
+            TARGET_REF="${DEFAULT_REF}"
+          fi
+
+          # Resolve exact commit SHA so both amd64 and arm64 runners build the identical commit
+          API_REF="${TARGET_REF}"
+          if [ "${API_REF}" = "latest" ]; then
+            API_REF="main"
+          fi
+
+          RESOLVED_SHA="$(curl -fsSL "https://api.github.com/repos/bkerler/mtkclient/commits/${API_REF}" | jq -r '.sha')"
+          SHORT_SHA="${RESOLVED_SHA:0:7}"
+          MTK_VERSION="$(curl -fsSL "https://raw.githubusercontent.com/bkerler/mtkclient/${RESOLVED_SHA}/pyproject.toml" \
+            | python3 -c 'import sys, tomllib; print(tomllib.loads(sys.stdin.read())["project"]["version"])' 2>/dev/null || echo "unknown")"
+
+          TAGS=()
+          if [ -n "${INPUT_CUSTOM_TAG}" ]; then
+            TAGS+=("${IMAGE}:${INPUT_CUSTOM_TAG}")
+          elif [ "${EVENT_NAME}" = "schedule" ] || [ "${TARGET_REF}" = "latest" ]; then
+            TAGS+=("${IMAGE}:edge" "${IMAGE}:edge-${SHORT_SHA}")
+          elif [ "${EVENT_NAME}" = "workflow_dispatch" ]; then
+            SAFE_REF="$(echo "${TARGET_REF}" | sed 's/[^a-zA-Z0-9._-]/-/g')"
+            TAGS+=("${IMAGE}:${SAFE_REF}" "${IMAGE}:${MTK_VERSION}-${SHORT_SHA}")
+          elif [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            TAGS+=("${IMAGE}:latest" "${IMAGE}:${GITHUB_REF_NAME}" "${IMAGE}:${MTK_VERSION}-${SHORT_SHA}")
+          else
+            TAGS+=("${IMAGE}:latest" "${IMAGE}:${MTK_VERSION}-${SHORT_SHA}")
+          fi
+
+          # Deduplicate tags
+          UNIQUE_TAGS="$(printf '%s\n' "${TAGS[@]}" | awk '!seen[$0]++' | paste -sd ',' -)"
+
+          {
+            echo "image=${IMAGE}"
+            echo "mtkclient_ref=${TARGET_REF}"
+            echo "resolved_sha=${RESOLVED_SHA}"
+            echo "short_sha=${SHORT_SHA}"
+            echo "mtk_version=${MTK_VERSION}"
+            echo "build_date=${BUILD_DATE}"
+            echo "tags=${UNIQUE_TAGS}"
+          } >> "${GITHUB_OUTPUT}"
+
+          echo "Image        : ${IMAGE}"
+          echo "Target ref   : ${TARGET_REF}"
+          echo "Resolved SHA : ${RESOLVED_SHA} (v${MTK_VERSION})"
+          echo "Output tags  : ${UNIQUE_TAGS}"
+
+  build:
+    name: Build (${{ matrix.platform }})
+    needs: resolve
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux/amd64
+            arch: amd64
+            runner: ubuntu-24.04
+          - platform: linux/arm64
+            arch: arm64
+            runner: ubuntu-24.04-arm
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push image by digest (non-PR)
+        id: build_push
+        if: github.event_name != 'pull_request'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: ${{ matrix.platform }}
+          build-args: |
+            MTKCLIENT_REF=${{ needs.resolve.outputs.resolved_sha }}
+            MTKCLIENT_COMMIT=${{ needs.resolve.outputs.resolved_sha }}
+            BUILD_DATE=${{ needs.resolve.outputs.build_date }}
+          outputs: type=image,name=${{ needs.resolve.outputs.image }},push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=gha,scope=${{ matrix.arch }}
+          cache-to: type=gha,scope=${{ matrix.arch }},mode=max
+
+      - name: Export image digest
+        if: github.event_name != 'pull_request'
+        run: |
+          mkdir -p /tmp/digests
+          DIGEST="${{ steps.build_push.outputs.digest }}"
+          touch "/tmp/digests/${DIGEST#sha256:}"
+
+      - name: Upload digest artifact
+        if: github.event_name != 'pull_request'
+        uses: actions/upload-artifact@v4
+        with:
+          name: digests-${{ matrix.arch }}
+          path: /tmp/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Build locally and run native smoke test (PR)
+        if: github.event_name == 'pull_request'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: ${{ matrix.platform }}
+          load: true
+          tags: mtkclient-docker:pr-${{ matrix.arch }}
+          build-args: |
+            MTKCLIENT_REF=${{ needs.resolve.outputs.resolved_sha }}
+            MTKCLIENT_COMMIT=${{ needs.resolve.outputs.resolved_sha }}
+            BUILD_DATE=${{ needs.resolve.outputs.build_date }}
+          cache-from: type=gha,scope=${{ matrix.arch }}
+          cache-to: type=gha,scope=${{ matrix.arch }},mode=max
+
+      - name: Run native architecture smoke test (PR)
+        if: github.event_name == 'pull_request'
+        run: |
+          docker run --rm mtkclient-docker:pr-${{ matrix.arch }} mtk --help >/dev/null
+          docker run --rm mtkclient-docker:pr-${{ matrix.arch }} \
+            sh -c 'test -e /usr/local/lib/libusb-1.0.so && ! ldd /usr/local/lib/libusb-1.0.so | grep -q libudev'
+          docker run --rm mtkclient-docker:pr-${{ matrix.arch }} \
+            /opt/mtkclient/.venv/bin/python -c 'import usb.backend.libusb1 as b; assert b.get_backend(find_library=lambda x: "libusb-1.0.so") is not None; import PySide6.QtWidgets; print("Smoke test OK")'
+
+  merge:
+    name: Merge Multi-Arch Manifest
+    needs: [resolve, build]
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download architecture digests
+        uses: actions/download-artifact@v4
+        with:
+          path: /tmp/digests
+          pattern: digests-*
+          merge-multiple: true
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Create and push multi-arch manifest
+        env:
+          IMAGE: ${{ needs.resolve.outputs.image }}
+          TAGS_CSV: ${{ needs.resolve.outputs.tags }}
+        run: |
+          set -euo pipefail
+
+          TAG_ARGS=()
+          IFS=',' read -r -a TAG_LIST <<< "${TAGS_CSV}"
+          for t in "${TAG_LIST[@]}"; do
+            TAG_ARGS+=(-t "${t}")
+          done
+
+          DIGEST_REFS=()
+          for f in /tmp/digests/*; do
+            DIGEST_REFS+=("${IMAGE}@sha256:$(basename "${f}")")
+          done
+
+          docker buildx imagetools create "${TAG_ARGS[@]}" "${DIGEST_REFS[@]}"
+          docker buildx imagetools inspect "${TAG_LIST[0]}"

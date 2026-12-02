@@ -1,0 +1,15 @@
+# Local environment secrets and host-specific overrides
+.env
+
+# Host data directory contents (keep folder structure tracked via .gitkeep)
+data/*
+!data/.gitkeep
+
+# OS & Editor files
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*~
+.vscode/
+.idea/
